@@ -1,6 +1,7 @@
 package com.example.armazenamento
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.ExperimentalFoundationApi
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.PlaybackParams
@@ -94,6 +95,7 @@ fun Miniatura(f: File) {
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 fun Visualizador(arqs: List<File>, inicio: Int, fechar: () -> Unit) {
     BackHandler { fechar() }
     val ctx = LocalContext.current
