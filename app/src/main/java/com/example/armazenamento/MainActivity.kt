@@ -1,158 +1,263 @@
 package com.example.armazenamento
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
-import android.provider.MediaStore
+import android.os.storage.StorageManager
+import android.provider.Settings
 import android.text.format.Formatter
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
-val Azul = Color(0xFF3E91FF)
 val Fundo = Color(0xFFF4F4F6)
 
-data class Cat(val nome: String, val bytes: Long, val cor: Color)
-data class Arq(val nome: String, val bytes: Long)
-
-fun soma(ctx: Context, uri: Uri): Long {
-    var t = 0L
-    ctx.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use { c ->
-        while (c.moveToNext()) t += c.getLong(0)
+fun volumes(ctx: Context): List<Pair<String, File>> {
+    if (Build.VERSION.SDK_INT < 30) return emptyList()
+    return ctx.getSystemService(StorageManager::class.java).storageVolumes.mapNotNull { v ->
+        v.directory?.let { (if (v.isPrimary) "Armazenamento interno" else v.getDescription(ctx)) to it }
     }
-    return t
 }
 
-fun maiores(ctx: Context): List<Arq> {
-    val l = mutableListOf<Arq>()
-    ctx.contentResolver.query(
-        MediaStore.Files.getContentUri("external"),
-        arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
-        "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (1,2,3)", null,
-        "${MediaStore.MediaColumns.SIZE} DESC"
-    )?.use { c ->
-        while (c.moveToNext() && l.size < 10) l.add(Arq(c.getString(0) ?: "?", c.getLong(1)))
+fun destino(pasta: File, f: File): File {
+    var d = File(pasta, f.name)
+    var i = 1
+    while (d.exists()) {
+        d = File(pasta, f.nameWithoutExtension + "_" + i + (if (f.extension.isEmpty()) "" else "." + f.extension))
+        i++
     }
-    return l
+    return d
+}
+
+fun colar(pasta: File, itens: List<File>, mover: Boolean): Int {
+    var n = 0
+    itens.forEach { f ->
+        try {
+            val d = destino(pasta, f)
+            if (d.absolutePath.startsWith(f.absolutePath + "/")) return@forEach
+            if (mover && f.renameTo(d)) { n++; return@forEach }
+            if (f.copyRecursively(d)) {
+                if (mover) f.deleteRecursively()
+                n++
+            }
+        } catch (e: Exception) { }
+    }
+    return n
+}
+
+fun abrir(ctx: Context, f: File) {
+    try {
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fp", f)
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
+        ctx.startActivity(
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        )
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "Nenhum app para abrir este arquivo", Toast.LENGTH_SHORT).show()
+    }
 }
 
 class MainActivity : ComponentActivity() {
+    private val retomar = mutableIntStateOf(0)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { Tela() }
+        setContent { Tela(retomar.intValue) }
+    }
+    override fun onResume() {
+        super.onResume()
+        retomar.intValue++
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Tela() {
+fun Tela(retomar: Int) {
     val ctx = LocalContext.current
-    val perms = if (Build.VERSION.SDK_INT >= 33)
-        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
-    else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    val scope = rememberCoroutineScope()
+    var dir by remember { mutableStateOf<File?>(null) }
+    val sel = remember { mutableStateListOf<File>() }
+    var clip by remember { mutableStateOf<List<File>>(emptyList()) }
+    var mover by remember { mutableStateOf(false) }
+    var tick by remember { mutableIntStateOf(0) }
+    var dialogo by remember { mutableIntStateOf(0) }
+    var texto by remember { mutableStateOf("") }
+    var ocupado by remember { mutableStateOf(false) }
 
-    var ok by remember { mutableStateOf(perms.all { ctx.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) }
-    val pedir = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
-        ok = r.values.all { it }
+    val liberado = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+    val d = dir
+    val vols = remember(retomar, tick) { volumes(ctx) }
+    val raiz = d != null && vols.any { it.second.path == d.path }
+    val itens = remember(d, tick) {
+        d?.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
     }
-    LaunchedEffect(Unit) { if (!ok) pedir.launch(perms) }
 
-    val st = remember { StatFs(Environment.getDataDirectory().path) }
-    val total = st.totalBytes
-    val usado = total - st.availableBytes
-    val frac = if (total > 0) usado.toFloat() / total else 0f
+    LaunchedEffect(d) { sel.clear() }
+    BackHandler(enabled = sel.isNotEmpty() || d != null) {
+        if (sel.isNotEmpty()) sel.clear() else dir = if (raiz) null else d?.parentFile
+    }
 
-    val dados by produceState<Pair<List<Cat>, List<Arq>>>(Pair(emptyList(), emptyList()), ok) {
-        value = if (!ok) Pair(emptyList(), emptyList()) else withContext(Dispatchers.IO) {
-            Pair(
-                listOf(
-                    Cat("Imagens", soma(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI), Color(0xFF3E91FF)),
-                    Cat("Vídeos", soma(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI), Color(0xFF7C5CFF)),
-                    Cat("Áudio", soma(ctx, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI), Color(0xFFFF8A3D))
-                ),
-                maiores(ctx)
-            )
+    fun rodar(bloco: () -> String) {
+        ocupado = true
+        scope.launch {
+            val msg = withContext(Dispatchers.IO) { bloco() }
+            ocupado = false
+            tick++
+            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
         }
     }
-    fun fmt(b: Long) = Formatter.formatFileSize(ctx, b)
 
-    Column(
-        Modifier.fillMaxSize().background(Fundo).verticalScroll(rememberScrollState())
-            .statusBarsPadding().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Text("Armazenamento", fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 12.dp))
+    if (!liberado) {
+        Column(
+            Modifier.fillMaxSize().background(Fundo).padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Para gerenciar seus arquivos e o pen drive, permita o acesso a todos os arquivos.", fontSize = 16.sp)
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName))
+                )
+            }) { Text("Permitir acesso") }
+        }
+        return
+    }
 
-        Cartao {
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Box(contentAlignment = Alignment.Center) {
-                    Canvas(Modifier.size(170.dp)) {
-                        val s = Stroke(18.dp.toPx(), cap = StrokeCap.Round)
-                        val p = s.width / 2
-                        val tam = Size(size.width - s.width, size.height - s.width)
-                        drawArc(Color(0xFFE3E3E8), 0f, 360f, false, Offset(p, p), tam, style = s)
-                        drawArc(Azul, -90f, 360f * frac, false, Offset(p, p), tam, style = s)
+    Column(Modifier.fillMaxSize().background(Fundo).statusBarsPadding()) {
+        val titulo = if (d == null) "Arquivos" else if (raiz) vols.first { it.second.path == d.path }.first else d.name
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(titulo, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+            if (d == null) TextButton({ tick++ }) { Text("Atualizar") }
+            else TextButton({ texto = ""; dialogo = 2 }) { Text("Nova pasta") }
+        }
+        if (ocupado) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+        Box(Modifier.weight(1f)) {
+            if (d == null) {
+                Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    vols.forEach { (nome, pasta) ->
+                        Column(
+                            Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(20.dp))
+                                .clickable { dir = pasta }.padding(20.dp)
+                        ) {
+                            Text("💾  $nome", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            val info = try {
+                                val s = StatFs(pasta.path)
+                                Formatter.formatFileSize(ctx, s.availableBytes) + " livres de " + Formatter.formatFileSize(ctx, s.totalBytes)
+                            } catch (e: Exception) { "" }
+                            Text(info, color = Color.Gray, fontSize = 13.sp)
+                        }
                     }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("${(frac * 100).toInt()}%", fontSize = 34.sp, fontWeight = FontWeight.Bold)
-                        Text("${fmt(usado)} de ${fmt(total)}", fontSize = 12.sp, color = Color.Gray)
+                    Text("Pen drive não apareceu? Conecte-o e toque em Atualizar.", color = Color.Gray, fontSize = 13.sp)
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize()) {
+                    items(itens, key = { it.path }) { f ->
+                        val marcado = f in sel
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .background(if (marcado) Color(0xFFD6E8FF) else Color.Transparent)
+                                .combinedClickable(
+                                    onClick = {
+                                        if (sel.isNotEmpty()) { if (marcado) sel.remove(f) else sel.add(f) }
+                                        else if (f.isDirectory) dir = f
+                                        else abrir(ctx, f)
+                                    },
+                                    onLongClick = { if (marcado) sel.remove(f) else sel.add(f) }
+                                )
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(if (f.isDirectory) "📁" else "📄", fontSize = 26.sp)
+                            Column(Modifier.padding(start = 14.dp)) {
+                                Text(f.name, maxLines = 1)
+                                Text(
+                                    if (f.isDirectory) "${f.list()?.size ?: 0} itens" else Formatter.formatFileSize(ctx, f.length()),
+                                    fontSize = 12.sp, color = Color.Gray
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
-        Cartao {
-            Text("Categorias", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-            if (!ok) Text("Permita o acesso a arquivos para ver os detalhes.", color = Color.Gray, fontSize = 14.sp)
-            dados.first.forEach { c ->
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(12.dp).background(c.cor, CircleShape))
-                    Text(c.nome, Modifier.padding(start = 12.dp).weight(1f))
-                    Text(fmt(c.bytes), color = Color.Gray)
-                }
-            }
-        }
-
-        Cartao {
-            Text("Maiores arquivos", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-            dados.second.forEach { a ->
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-                    Text(a.nome, Modifier.weight(1f), maxLines = 1, fontSize = 14.sp)
-                    Text(fmt(a.bytes), color = Color.Gray, fontSize = 14.sp, modifier = Modifier.padding(start = 8.dp))
+        if (sel.isNotEmpty() || (clip.isNotEmpty() && d != null)) {
+            Row(
+                Modifier.fillMaxWidth().background(Color.White).navigationBarsPadding().padding(8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                if (sel.isNotEmpty()) {
+                    TextButton({ clip = sel.toList(); mover = false; sel.clear() }) { Text("Copiar") }
+                    TextButton({ clip = sel.toList(); mover = true; sel.clear() }) { Text("Mover") }
+                    if (sel.size == 1) TextButton({ texto = sel[0].name; dialogo = 1 }) { Text("Renomear") }
+                    TextButton({ dialogo = 3 }) { Text("Excluir") }
+                } else {
+                    TextButton({
+                        val c = clip; val m = mover; val p = d!!
+                        clip = emptyList()
+                        rodar { colar(p, c, m).toString() + (if (m) " item(ns) movido(s)" else " item(ns) copiado(s)") }
+                    }) { Text("Colar aqui (${clip.size})") }
+                    TextButton({ clip = emptyList() }) { Text("Cancelar") }
                 }
             }
         }
     }
-}
 
-@Composable
-fun Cartao(conteudo: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(24.dp)).padding(20.dp), content = conteudo)
+    if (dialogo != 0) {
+        AlertDialog(
+            onDismissRequest = { dialogo = 0 },
+            title = { Text(when (dialogo) { 1 -> "Renomear"; 2 -> "Nova pasta"; else -> "Excluir ${sel.size} item(ns)?" }) },
+            text = { if (dialogo != 3) OutlinedTextField(texto, { texto = it }, singleLine = true) },
+            confirmButton = {
+                TextButton({
+                    val modo = dialogo
+                    val alvo = sel.toList()
+                    val pasta = dir
+                    val t = texto
+                    dialogo = 0
+                    sel.clear()
+                    rodar {
+                        when (modo) {
+                            1 -> if (alvo[0].renameTo(File(alvo[0].parentFile, t))) "Renomeado" else "Não foi possível renomear"
+                            2 -> if (File(pasta, t).mkdirs()) "Pasta criada" else "Não foi possível criar"
+                            else -> { alvo.forEach { it.deleteRecursively() }; "Excluído" }
+                        }
+                    }
+                }) { Text("OK") }
+            },
+            dismissButton = { TextButton({ dialogo = 0 }) { Text("Cancelar") } }
+        )
+    }
 }
