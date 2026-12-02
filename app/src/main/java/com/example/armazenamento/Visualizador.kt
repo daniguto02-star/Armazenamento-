@@ -3,7 +3,7 @@ package com.example.armazenamento
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.graphics.PlaybackParams
+import android.media.PlaybackParams
 import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.media.ThumbnailUtils
