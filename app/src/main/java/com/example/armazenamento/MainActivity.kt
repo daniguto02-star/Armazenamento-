@@ -22,6 +22,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -110,6 +111,8 @@ fun Tela(retomar: Int) {
     var dialogo by remember { mutableIntStateOf(0) }
     var texto by remember { mutableStateOf("") }
     var ocupado by remember { mutableStateOf(false) }
+    var visor by remember { mutableStateOf<Pair<List<File>, Int>?>(null) }
+    val lista = rememberLazyListState()
 
     val liberado = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
     val d = dir
@@ -151,6 +154,12 @@ fun Tela(retomar: Int) {
         return
     }
 
+    val v = visor
+    if (v != null) {
+        Visualizador(v.first, v.second) { visor = null }
+        return
+    }
+
     Column(Modifier.fillMaxSize().background(Fundo).statusBarsPadding()) {
         val titulo = if (d == null) "Arquivos" else if (raiz) vols.first { it.second.path == d.path }.first else d.name
         Row(
@@ -182,7 +191,7 @@ fun Tela(retomar: Int) {
                     Text("Pen drive não apareceu? Conecte-o e toque em Atualizar.", color = Color.Gray, fontSize = 13.sp)
                 }
             } else {
-                LazyColumn(Modifier.fillMaxSize()) {
+                LazyColumn(Modifier.fillMaxSize(), state = lista) {
                     items(itens, key = { it.path }) { f ->
                         val marcado = f in sel
                         Row(
@@ -192,6 +201,7 @@ fun Tela(retomar: Int) {
                                     onClick = {
                                         if (sel.isNotEmpty()) { if (marcado) sel.remove(f) else sel.add(f) }
                                         else if (f.isDirectory) dir = f
+                                        else if (ehMidia(f)) { val m = itens.filter { ehMidia(it) }; visor = Pair(m, m.indexOf(f)) }
                                         else abrir(ctx, f)
                                     },
                                     onLongClick = { if (marcado) sel.remove(f) else sel.add(f) }
@@ -199,7 +209,7 @@ fun Tela(retomar: Int) {
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(if (f.isDirectory) "📁" else "📄", fontSize = 26.sp)
+                            Miniatura(f)
                             Column(Modifier.padding(start = 14.dp)) {
                                 Text(f.name, maxLines = 1)
                                 Text(
